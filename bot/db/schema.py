@@ -428,7 +428,7 @@ async def init_schema(
     db_path: Optional[Path] = None,
 ) -> None:
     await conn.executescript(TABLES_SQL)
-    await conn.execute(
+    version_row = await conn.execute(
         "INSERT OR IGNORE INTO schema_version (id, version) VALUES (1, ?)",
         (SCHEMA_VERSION,),
     )
@@ -481,6 +481,14 @@ async def init_schema(
 
     await run_migrations(conn, db_path=db_path)
     await seed_if_empty(conn)
+    if version_row.rowcount == 1:
+        # Fresh databases start at SCHEMA_VERSION and skip data migrations.
+        from .migrations import m041_series_new_year_2026, m042_rename_new_year_2027
+
+        if not conn.in_transaction:
+            await conn.execute("BEGIN IMMEDIATE")
+        await m041_series_new_year_2026.upgrade(conn)
+        await m042_rename_new_year_2027.upgrade(conn)
     # На актуальной схеме пути image_url всегда /assets/cards/...
     await refresh_card_urls(conn)
     await conn.commit()

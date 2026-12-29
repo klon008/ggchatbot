@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import aiosqlite
 
@@ -13,8 +15,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bot.db.migrate import get_schema_version
-from bot.db.schema import SCHEMA_VERSION, init_schema
+from bot.db.migrate import get_schema_version, run_migrations
+from bot.db.migrations import MIGRATIONS
+from bot.db.schema import SCHEMA_VERSION, TABLES_SQL, init_schema
 
 LEGACY = {
     1: """
@@ -108,7 +111,56 @@ async def check(start_ver: int) -> None:
         db_path.unlink(missing_ok=True)
 
 
+async def check_new_year_rename() -> None:
+    async with aiosqlite.connect(":memory:", isolation_level=None) as conn:
+        await conn.execute("PRAGMA foreign_keys=ON")
+        await init_schema(conn)
+        assert await conn.execute_fetchall(
+            "SELECT count(*) FROM cards WHERE series_id='new_year_2027'"
+        ) == [(20,)]
+    async with aiosqlite.connect(":memory:", isolation_level=None) as conn:
+        await conn.execute("PRAGMA foreign_keys=ON")
+        await conn.executescript(TABLES_SQL)
+        await conn.execute("INSERT INTO schema_version VALUES (1, 40)")
+        with patch("bot.db.migrate.MIGRATIONS", [m for m in MIGRATIONS if m.VERSION <= 41]):
+            await run_migrations(conn)
+        await conn.executescript("""
+            UPDATE draws SET cost_points=1234 WHERE id='draw-new_year_2026-001';
+            INSERT INTO user_cards VALUES ('u','lilo_ny2026','now','draw-new_year_2026-001',
+                'Тираж № 010','new_year_2026','Новогодний 2026');
+            INSERT INTO booster_openings VALUES ('o','u','draw-new_year_2026-001',
+                'new_year_2026','now',1234,'[{"card_id":"lilo_ny2026","refund":0}]',0);
+            INSERT INTO draw_card_stats VALUES ('draw-new_year_2026-001','lilo_ny2026',1,0,1);
+            INSERT INTO draw_user_stats VALUES ('draw-new_year_2026-001','u',1,1234,0,0,1);
+            INSERT INTO draw_templates VALUES (1,'test','draw-new_year_2026-001',
+                'new_year_2026',1234,6,0,'{}','now','now');
+        """)
+        with patch("bot.db.migrate.MIGRATIONS", [m for m in MIGRATIONS if m.VERSION == 42]):
+            assert await run_migrations(conn) == 42
+            assert await run_migrations(conn) == 42
+        assert not await conn.execute_fetchall("PRAGMA foreign_key_check")
+        assert await conn.execute_fetchall("""
+            SELECT count(*) FROM booster_pool p JOIN cards c ON p.card_id=c.id
+            WHERE p.booster_id='new_year_2027' AND c.series_id='new_year_2027'
+              AND c.name LIKE '%НГ27' AND c.image_url='/assets/cards/' || c.id || '.webp'
+        """) == [(20,)]
+        rows = await conn.execute_fetchall("""
+            SELECT d.cost_points, u.booster_name, o.cards_rolled, s.appear_count, a.spent_points
+            FROM draws d JOIN user_cards u ON u.draw_id=d.id AND u.booster_id=d.booster_id
+            JOIN booster_openings o USING (draw_id,booster_id,user_id)
+            JOIN draw_card_stats s USING (draw_id,card_id)
+            JOIN draw_user_stats a USING (draw_id,user_id)
+            JOIN draw_templates t ON t.planned_draw_id=d.id AND t.booster_id=d.booster_id
+            WHERE d.id='draw-new_year_2027-001' AND u.card_id='lilo_ny2027'
+        """)
+        [(price, name, rolled, appearances, spent)] = rows
+        assert (price, name, appearances, spent) == (1234, "Новогодний 2027", 1, 1234)
+        assert json.loads(rolled) == [{"card_id": "lilo_ny2027", "refund": 0}]
+        print("[OK] v41 -> v42: New Year cards, history, stats and template")
+
+
 async def main() -> int:
+    await check_new_year_rename()
     for ver in sorted(LEGACY):
         await check(ver)
     print("RESULT: PASS")
