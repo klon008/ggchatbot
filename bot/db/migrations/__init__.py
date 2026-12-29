@@ -46,6 +46,7 @@ from . import (
     m038_messaging,
     m039_series_villains,
     m040_series_halloween_2026,
+    m041_series_new_year_2026,
 )
 
 
@@ -96,4 +97,5 @@ MIGRATIONS: list[Migration] = [
     m038_messaging,
     m039_series_villains,
     m040_series_halloween_2026,
+    m041_series_new_year_2026,
 ]
